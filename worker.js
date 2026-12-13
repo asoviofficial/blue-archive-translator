@@ -6,7 +6,8 @@
 //
 // 必要な環境変数(Secret):
 //   DISCORD_TOKEN  Botトークン
-//   CHANNEL_IDS    監視するチャンネルID(カンマ区切り)
+//   CHANNEL_IDS    任意。未設定か * ならBotが見える全テキストチャンネルを自動で監視。
+//                  絞る場合はチャンネルIDをカンマ区切り
 // 任意:
 //   ONLY_HANDLES   デフォルト EN_BlueArchive,KR_BlueArchive。* で全アカウント
 //   LOOKBACK_HOURS 拾う範囲(時間)。デフォルト24
@@ -217,15 +218,45 @@ async function postReply(env, channelId, messageId, embed) {
   return resp.ok;
 }
 
+async function discoverChannelIds(env) {
+  // Botが参加している全サーバーのテキスト/アナウンスチャンネルを列挙する。
+  // 見えないチャンネルはメッセージ取得で403になってスキップされる。
+  const guildsResp = await discordFetch(env, "/users/@me/guilds");
+  if (!guildsResp.ok) return [];
+  const guilds = await guildsResp.json().catch(() => []);
+  const ids = [];
+  for (const guild of guilds) {
+    const resp = await discordFetch(env, `/guilds/${guild.id}/channels`);
+    if (!resp.ok) continue;
+    const channels = await resp.json().catch(() => []);
+    for (const ch of channels) {
+      if (ch.type === 0 || ch.type === 5) ids.push(ch.id);
+    }
+    const threadsResp = await discordFetch(env, `/guilds/${guild.id}/threads/active`);
+    if (threadsResp.ok) {
+      const threads = await threadsResp.json().catch(() => ({}));
+      for (const th of threads.threads || []) ids.push(th.id);
+    }
+  }
+  return ids.slice(0, 100);
+}
+
 export async function runOnce(env) {
-  const channelIds = (env.CHANNEL_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
-  if (!env.DISCORD_TOKEN || channelIds.length === 0) {
-    return { error: "DISCORD_TOKEN / CHANNEL_IDS が未設定" };
+  if (!env.DISCORD_TOKEN) {
+    return { error: "DISCORD_TOKEN が未設定" };
   }
   if (!botUserId) {
     const me = await discordFetch(env, "/users/@me");
     if (!me.ok) return { error: `Discord認証失敗: ${me.status}` };
     botUserId = (await me.json()).id;
+  }
+  const rawChannelIds = (env.CHANNEL_IDS || "").trim();
+  const channelIds =
+    rawChannelIds === "" || rawChannelIds === "*"
+      ? await discoverChannelIds(env)
+      : rawChannelIds.split(",").map((s) => s.trim()).filter(Boolean);
+  if (channelIds.length === 0) {
+    return { error: "監視できるチャンネルが見つからない(Botをサーバーに招待したか確認)" };
   }
   const onlyHandlesRaw = (env.ONLY_HANDLES || "EN_BlueArchive,KR_BlueArchive").trim();
   const onlyHandles =
