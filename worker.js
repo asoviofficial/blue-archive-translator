@@ -553,7 +553,7 @@ export default {
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname === "/interactions" && request.method === "POST") {
+    if (url.pathname.endsWith("/interactions") && request.method === "POST") {
       return handleInteraction(request, env, ctx);
     }
     if (url.pathname === "/run" && env.RUN_KEY && url.searchParams.get("key") === env.RUN_KEY) {
