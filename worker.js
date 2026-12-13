@@ -242,8 +242,17 @@ async function discordFetch(env, path, options = {}) {
   });
 }
 
-async function postReply(env, channelId, messageId, embed, attachment = null) {
+export function extractYouTubeUrls(text) {
+  const urls =
+    text.match(
+      /https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?[^\s)]+|shorts\/[\w-]+|live\/[\w-]+)|youtu\.be\/[\w-]+)(?:\?[^\s)]*)?/g
+    ) || [];
+  return [...new Set(urls.map((url) => url.replace(/[.,!?]+$/, "")))].slice(0, 2);
+}
+
+async function postReply(env, channelId, messageId, embed, attachment = null, content = "") {
   const payload = {
+    ...(content ? { content } : {}),
     embeds: Array.isArray(embed) ? embed : [embed],
     message_reference: { message_id: messageId },
     allowed_mentions: { parse: [] },
@@ -407,8 +416,13 @@ export async function runOnce(env) {
             image: { url },
           })),
         ];
+        // YouTubeリンクは本文に生URLで入れるとDiscordが再生可能な埋め込みに展開する。
+        const youtubeContent = extractYouTubeUrls(
+          `${result.text}\n${result.quoteText || ""}`
+        ).join("\n");
         replied =
-          (await postReply(env, channelId, message.id, embeds, attachment)) || replied;
+          (await postReply(env, channelId, message.id, embeds, attachment, youtubeContent)) ||
+          replied;
       }
       if (replied) handled += 1;
     }
