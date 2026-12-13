@@ -230,27 +230,58 @@ const DISCORD_API = "https://discord.com/api/v10";
 let botUserId = null;
 
 async function discordFetch(env, path, options = {}) {
+  const isForm = typeof FormData !== "undefined" && options.body instanceof FormData;
   return fetch(`${DISCORD_API}${path}`, {
     ...options,
     headers: {
       Authorization: `Bot ${env.DISCORD_TOKEN}`,
       "User-Agent": "DiscordBot (discord-tweet-translator, 1.0)",
-      "Content-Type": "application/json",
+      ...(isForm ? {} : { "Content-Type": "application/json" }),
       ...(options.headers || {}),
     },
   });
 }
 
-async function postReply(env, channelId, messageId, embed) {
+async function postReply(env, channelId, messageId, embed, attachment = null) {
+  const payload = {
+    embeds: Array.isArray(embed) ? embed : [embed],
+    message_reference: { message_id: messageId },
+    allowed_mentions: { parse: [] },
+  };
+  let body;
+  if (attachment) {
+    body = new FormData();
+    body.append(
+      "payload_json",
+      JSON.stringify({ ...payload, attachments: [{ id: 0, filename: attachment.filename }] })
+    );
+    body.append("files[0]", attachment.blob, attachment.filename);
+  } else {
+    body = JSON.stringify(payload);
+  }
   const resp = await discordFetch(env, `/channels/${channelId}/messages`, {
     method: "POST",
-    body: JSON.stringify({
-      embeds: Array.isArray(embed) ? embed : [embed],
-      message_reference: { message_id: messageId },
-      allowed_mentions: { parse: [] },
-    }),
+    body,
   });
   return resp.ok;
+}
+
+async function fetchVideoAttachment(video) {
+  // 動画を添付ファイルとして送ると、サムネイルを押してその場で再生できる。
+  // Discordの添付上限(無課金サーバーで25MB)を超える場合はリンク表示にフォールバック。
+  try {
+    const resp = await fetch(video.url, {
+      headers: { "User-Agent": "discord-tweet-translator/1.0" },
+    });
+    if (!resp.ok) return null;
+    const length = Number(resp.headers.get("content-length") || 0);
+    if (length > 24 * 1024 * 1024) return null;
+    const blob = await resp.blob();
+    if (!blob.size || blob.size > 24 * 1024 * 1024) return null;
+    return { blob, filename: "video.mp4" };
+  } catch {
+    return null;
+  }
 }
 
 async function discoverChannelIds(env) {
@@ -351,11 +382,18 @@ export async function runOnce(env) {
         let description = result.text.slice(0, 4000);
         if (result.quoteText) description += `\n\n> ${result.quoteText.slice(0, 500)}`;
         const media = result.media || { images: [], videos: [] };
-        for (const video of media.videos) {
-          description += `\n\n🎬 [動画を見る](${video.url})`;
+        const attachment = media.videos[0]
+          ? await fetchVideoAttachment(media.videos[0])
+          : null;
+        if (!attachment) {
+          for (const video of media.videos) {
+            description += `\n\n🎬 [動画を見る](${video.url})`;
+          }
         }
         const mainImage =
-          media.images[0] || (media.videos[0] && media.videos[0].thumbnail) || "";
+          media.images[0] ||
+          (!attachment && media.videos[0] && media.videos[0].thumbnail) ||
+          "";
         const embeds = [
           {
             title: `🇯🇵 @${result.handle} の日本語訳`,
@@ -369,7 +407,8 @@ export async function runOnce(env) {
             image: { url },
           })),
         ];
-        replied = (await postReply(env, channelId, message.id, embeds)) || replied;
+        replied =
+          (await postReply(env, channelId, message.id, embeds, attachment)) || replied;
       }
       if (replied) handled += 1;
     }
