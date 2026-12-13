@@ -316,6 +316,148 @@ async function discoverChannelIds(env) {
   return ids.slice(0, 100);
 }
 
+export async function buildTweetMessage(result) {
+  let description = result.text.slice(0, 4000);
+  if (result.quoteText) description += `\n\n> ${result.quoteText.slice(0, 500)}`;
+  const media = result.media || { images: [], videos: [] };
+  const attachment = media.videos[0] ? await fetchVideoAttachment(media.videos[0]) : null;
+  if (!attachment) {
+    for (const video of media.videos) {
+      description += `\n\n🎬 [動画を見る](${video.url})`;
+    }
+  }
+  const mainImage =
+    media.images[0] || (!attachment && media.videos[0] && media.videos[0].thumbnail) || "";
+  const embeds = [
+    {
+      title: `🇯🇵 @${result.handle} の日本語訳`,
+      description: description.slice(0, 4096),
+      url: result.url || undefined,
+      color: 0x1d9bf0,
+      ...(mainImage ? { image: { url: mainImage } } : {}),
+    },
+    ...media.images.slice(1).map((url) => ({
+      url: result.url || undefined,
+      image: { url },
+    })),
+  ];
+  // YouTubeリンクは本文に生URLで入れるとDiscordが再生可能な埋め込みに展開する。
+  const content = extractYouTubeUrls(`${result.text}\n${result.quoteText || ""}`).join("\n");
+  return { embeds, attachment, content };
+}
+
+async function translateTextToMessage(text) {
+  const forum = [...text.matchAll(FORUM_RE)][0];
+  if (forum) {
+    const result = await fetchForumTranslation(forum[1], forum[2]);
+    if (result) {
+      return {
+        content: "",
+        attachment: null,
+        embeds: [
+          {
+            title: `🇯🇵 ${result.title.slice(0, 240)}`,
+            description: result.text.slice(0, 4000),
+            url: result.url,
+            color: 0x1d9bf0,
+          },
+        ],
+      };
+    }
+  }
+  const tweet = [...text.matchAll(STATUS_RE)].filter((m) => !m[3])[0];
+  if (tweet) {
+    const result = await fetchTweetTranslation(tweet[2]);
+    if (result) return buildTweetMessage(result);
+  }
+  return null;
+}
+
+function hexToBytes(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return bytes;
+}
+
+async function verifyDiscordSignature(request, bodyText, publicKeyHex) {
+  const signature = request.headers.get("x-signature-ed25519");
+  const timestamp = request.headers.get("x-signature-timestamp");
+  if (!signature || !timestamp || !publicKeyHex) return false;
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      hexToBytes(publicKeyHex),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    return await crypto.subtle.verify(
+      "Ed25519",
+      key,
+      hexToBytes(signature),
+      new TextEncoder().encode(timestamp + bodyText)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// アプリコマンド(スラッシュ/メッセージ右クリック)用。Interactions Endpointとして使う。
+// 必要な環境変数: DISCORD_PUBLIC_KEY(Developer PortalのGeneral Information)
+export async function handleInteraction(request, env, ctx) {
+  const bodyText = await request.text();
+  if (!(await verifyDiscordSignature(request, bodyText, env.DISCORD_PUBLIC_KEY))) {
+    return new Response("invalid signature", { status: 401 });
+  }
+  const interaction = JSON.parse(bodyText);
+  if (interaction.type === 1) return Response.json({ type: 1 }); // PING
+  if (interaction.type !== 2 && interaction.type !== 3) {
+    return Response.json({ type: 4, data: { content: "未対応のコマンドです" } });
+  }
+  const data = interaction.data || {};
+  let text = "";
+  if (data.resolved && data.resolved.messages) {
+    const messages = Object.values(data.resolved.messages);
+    if (messages[0]) text = messages[0].content || "";
+  }
+  if (!text && data.options) {
+    const option = data.options.find((o) => o.name === "url");
+    if (option) text = String(option.value || "");
+  }
+  const followUp = (async () => {
+    const built = text ? await translateTextToMessage(text) : null;
+    const payload = built
+      ? {
+          ...(built.content ? { content: built.content } : {}),
+          embeds: built.embeds,
+          allowed_mentions: { parse: [] },
+        }
+      : { content: "翻訳できるEN/KR公式投稿・フォーラム記事のリンクが見つからなかったよ" };
+    const url = `${DISCORD_API}/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`;
+    if (built && built.attachment) {
+      const form = new FormData();
+      form.append(
+        "payload_json",
+        JSON.stringify({
+          ...payload,
+          attachments: [{ id: 0, filename: built.attachment.filename }],
+        })
+      );
+      form.append("files[0]", built.attachment.blob, built.attachment.filename);
+      await fetch(url, { method: "PATCH", body: form });
+    } else {
+      await fetch(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }
+  })();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(followUp);
+  else followUp.catch(() => {});
+  return Response.json({ type: 5 }); // deferred: 「考え中…」を即表示
+}
+
 export async function runOnce(env) {
   if (!env.DISCORD_TOKEN) {
     return { error: "DISCORD_TOKEN が未設定" };
@@ -388,41 +530,16 @@ export async function runOnce(env) {
         const result = await fetchTweetTranslation(statusId);
         if (!result) continue;
         if (onlyHandles && !onlyHandles.has(result.handle.toLowerCase())) continue;
-        let description = result.text.slice(0, 4000);
-        if (result.quoteText) description += `\n\n> ${result.quoteText.slice(0, 500)}`;
-        const media = result.media || { images: [], videos: [] };
-        const attachment = media.videos[0]
-          ? await fetchVideoAttachment(media.videos[0])
-          : null;
-        if (!attachment) {
-          for (const video of media.videos) {
-            description += `\n\n🎬 [動画を見る](${video.url})`;
-          }
-        }
-        const mainImage =
-          media.images[0] ||
-          (!attachment && media.videos[0] && media.videos[0].thumbnail) ||
-          "";
-        const embeds = [
-          {
-            title: `🇯🇵 @${result.handle} の日本語訳`,
-            description: description.slice(0, 4096),
-            url: result.url || undefined,
-            color: 0x1d9bf0,
-            ...(mainImage ? { image: { url: mainImage } } : {}),
-          },
-          ...media.images.slice(1).map((url) => ({
-            url: result.url || undefined,
-            image: { url },
-          })),
-        ];
-        // YouTubeリンクは本文に生URLで入れるとDiscordが再生可能な埋め込みに展開する。
-        const youtubeContent = extractYouTubeUrls(
-          `${result.text}\n${result.quoteText || ""}`
-        ).join("\n");
+        const built = await buildTweetMessage(result);
         replied =
-          (await postReply(env, channelId, message.id, embeds, attachment, youtubeContent)) ||
-          replied;
+          (await postReply(
+            env,
+            channelId,
+            message.id,
+            built.embeds,
+            built.attachment,
+            built.content
+          )) || replied;
       }
       if (replied) handled += 1;
     }
@@ -434,8 +551,11 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runOnce(env));
   },
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === "/interactions" && request.method === "POST") {
+      return handleInteraction(request, env, ctx);
+    }
     if (url.pathname === "/run" && env.RUN_KEY && url.searchParams.get("key") === env.RUN_KEY) {
       const result = await runOnce(env);
       return Response.json(result);
