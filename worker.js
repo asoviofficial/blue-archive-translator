@@ -333,11 +333,14 @@ async function fetchTweetTranslation(statusId) {
   if (!quoteTranslation) {
     quoteTranslation = restoreText(((quote.translation || {}).text || "").trim(), new Map(), lang);
   }
+  const handle = (status.author || {}).screen_name || "";
   return {
-    handle: (status.author || {}).screen_name || "",
+    id: String(statusId),
+    handle,
     text: translation,
     quoteText: quoteTranslation,
-    url: status.url || "",
+    // urlが空だと重複防止の目印が無くなるので、必ず組み立てて入れる
+    url: status.url || `https://x.com/${handle}/status/${statusId}`,
     media: extractMedia(status),
   };
 }
@@ -363,6 +366,7 @@ async function fetchForumTranslation(community, threadId) {
   const translatedBody = await translateLong(body, lang, map, pattern);
   if (translatedTitle === null || translatedBody === null) return null;
   return {
+    id: String(threadId),
     title: translatedTitle,
     text: translatedBody,
     url: `https://forum.nexon.com/${community}/board_view?thread=${threadId}`,
@@ -459,6 +463,32 @@ async function discoverChannelIds(env) {
   return ids.slice(0, 100);
 }
 
+// 翻訳済みの目印を集める。自動返信もアプリコマンドの応答も、BotのEmbedに
+// 元投稿URLとフッターのIDが入るので、どちらで翻訳しても二重投稿にならない。
+export function collectDoneIds(messages, botId) {
+  const ids = new Set();
+  const messageIds = new Set();
+  for (const m of messages || []) {
+    if (!m.author || m.author.id !== botId) continue;
+    if (m.message_reference && m.message_reference.message_id) {
+      messageIds.add(m.message_reference.message_id);
+    }
+    for (const embed of m.embeds || []) {
+      const footer = (embed.footer && embed.footer.text) || "";
+      const fm = footer.match(/ブルアカ翻訳\s*·\s*(\d+)/);
+      if (fm) ids.add(fm[1]);
+      if (embed.url) {
+        for (const mm of embed.url.matchAll(STATUS_RE)) ids.add(mm[2]);
+        for (const mm of embed.url.matchAll(FORUM_RE)) ids.add(mm[2]);
+        // 旧形式の目印: URL中の数字列。フォーラムのthread IDは7桁程度なので
+        // 10桁以上に絞ると漏れて、再起動のたびに再翻訳されてしまう
+        for (const n of embed.url.match(/\d{6,}/g) || []) ids.add(n);
+      }
+    }
+  }
+  return { ids, messageIds };
+}
+
 export async function buildTweetMessage(result) {
   let description = result.text.slice(0, 4000);
   if (result.quoteText) description += `\n\n> ${result.quoteText.slice(0, 500)}`;
@@ -477,6 +507,7 @@ export async function buildTweetMessage(result) {
       description: description.slice(0, 4096),
       url: result.url || undefined,
       color: 0x1d9bf0,
+      ...(result.id ? { footer: { text: `ブルアカ翻訳 · ${result.id}` } } : {}),
       ...(mainImage ? { image: { url: mainImage } } : {}),
     },
     ...media.images.slice(1).map((url) => ({
@@ -503,6 +534,7 @@ async function translateTextToMessage(text) {
             description: result.text.slice(0, 4000),
             url: result.url,
             color: 0x1d9bf0,
+            footer: { text: `ブルアカ翻訳 · ${result.id}` },
           },
         ],
       };
@@ -628,19 +660,10 @@ export async function runOnce(env) {
   let handled = 0;
 
   for (const channelId of channelIds) {
-    const resp = await discordFetch(env, `/channels/${channelId}/messages?limit=50`);
+    const resp = await discordFetch(env, `/channels/${channelId}/messages?limit=100`);
     if (!resp.ok) continue;
     const messages = await resp.json().catch(() => []);
-    const doneIds = new Set();
-    for (const m of messages) {
-      if (m.author && m.author.id === botUserId) {
-        for (const embed of m.embeds || []) {
-          if (embed.url) {
-            for (const id of embed.url.match(/\d{10,}/g) || []) doneIds.add(id);
-          }
-        }
-      }
-    }
+    const { ids: doneIds, messageIds: doneMessageIds } = collectDoneIds(messages, botUserId);
     for (const message of [...messages].reverse()) {
       if (handled >= 5) return { handled };
       if (!message.author || message.author.bot || !message.content) continue;
@@ -656,6 +679,17 @@ export async function runOnce(env) {
         ...tweetLinks.map((m) => m[2]),
       ]);
       if (ids.size === 0 || [...ids].some((id) => doneIds.has(id))) continue;
+      if (doneMessageIds.has(message.id)) continue;
+
+      // 投稿直前に再確認する。取得後にアプリコマンドや別の実行が
+      // 先に翻訳していたら、二重投稿せずに済む
+      const recheck = await discordFetch(env, `/channels/${channelId}/messages?limit=30`);
+      if (recheck.ok) {
+        const latest = collectDoneIds(await recheck.json().catch(() => []), botUserId);
+        for (const id of latest.ids) doneIds.add(id);
+        for (const id of latest.messageIds) doneMessageIds.add(id);
+        if ([...ids].some((id) => doneIds.has(id)) || doneMessageIds.has(message.id)) continue;
+      }
 
       let replied = false;
       for (const [, community, threadId] of forumLinks) {
@@ -667,6 +701,7 @@ export async function runOnce(env) {
             description: result.text.slice(0, 4000),
             url: result.url,
             color: 0x1d9bf0,
+            footer: { text: `ブルアカ翻訳 · ${result.id}` },
           })) || replied;
       }
       for (const [, , statusId] of tweetLinks) {
@@ -684,7 +719,12 @@ export async function runOnce(env) {
             built.content
           )) || replied;
       }
-      if (replied) handled += 1;
+      if (replied) {
+        handled += 1;
+        // 同じ実行の中で同じリンクがもう一度出てきても再翻訳しない
+        for (const id of ids) doneIds.add(id);
+        doneMessageIds.add(message.id);
+      }
     }
   }
   return { handled };
