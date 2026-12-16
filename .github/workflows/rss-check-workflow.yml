@@ -11,4 +11,4 @@ jobs:
         run: |
           curl -sS -X POST \
             -H "x-check-secret: ${{ secrets.CHECK_SECRET }}" \
-            https://asobigakari-bot.netlify.app/.netlify/functions/rss-check
+            https://asobigakari-bot-asoviofficials-projects.vercel.app/api/rss-check
