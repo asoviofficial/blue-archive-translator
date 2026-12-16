@@ -1,0 +1,14 @@
+name: asobigakari-rss-check
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call rss-check
+        run: |
+          curl -sS -X POST \
+            -H "x-check-secret: ${{ secrets.CHECK_SECRET }}" \
+            https://asobigakari-bot.netlify.app/.netlify/functions/rss-check
