@@ -66,6 +66,8 @@ const GLOSSARY = {
   "離脱コンテンツ": "終了予定のコンテンツ",
   "離脱報酬": "終了予定の報酬",
   "スペシャルタスク": "特別任務",
+  "さゆり": "サユリ",
+  "まきな": "マキナ",
 };
 
 function escapeRe(s) {
@@ -117,6 +119,12 @@ Object.assign(NAMES_EN, {
   "Forever No. 183!": "183号よ永遠に！",
   "No. 183 Forever!": "183号よ永遠に！",
   "183 Forever!": "183号よ永遠に！",
+  "Sayuri": "サユリ",
+  "Makina": "マキナ",
+});
+Object.assign(NAMES_KR, {
+  "사유리": "サユリ",
+  "마키나": "マキナ",
 });
 const PROTECT_EN_RE = compileProtect(NAMES_EN, true);
 const PROTECT_TW_RE = compileProtect(NAMES_TW, false);
@@ -262,6 +270,8 @@ export function protectText(text, map, pattern, sourceLang = "en") {
     return key;
   };
   text = text.replace(KEEP_RE, (m) => stash(m));
+  // Ep. 268 / Episode 268 は第268話に固定する(機械翻訳が第1話268と崩すため)
+  text = text.replace(/\b(?:Ep\.|Episode)\s*(\d+)/g, (m, n) => stash(`第${n}話`));
   // 日時は翻訳前にプレースホルダ化し、翻訳後に <t:...> として戻す
   text = replaceDatetimes(text, sourceLang, (markup) => stash(markup));
   pattern.lastIndex = 0;
