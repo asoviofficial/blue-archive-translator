@@ -238,18 +238,32 @@ export function restoreText(text, restore, sourceLang = null) {
   return text.trim();
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export async function translateProtected(text, sourceLang = "en", map = NAMES_EN, pattern = PROTECT_EN_RE) {
   if (!text.trim()) return "";
   const [protectedText, restore] = protectText(text, map, pattern, sourceLang);
-  const url =
-    "https://translate.googleapis.com/translate_a/single?" +
-    new URLSearchParams({ client: "gtx", sl: sourceLang, tl: "ja", dt: "t", q: protectedText });
-  const resp = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
-  if (!resp.ok) return null;
-  const data = await resp.json().catch(() => null);
-  if (!data || !Array.isArray(data[0])) return null;
-  const translated = data[0].map((seg) => (seg && seg[0]) || "").join("");
-  return translated.trim() ? restoreText(translated, restore, sourceLang) : null;
+  // 非公式エンドポイントは共有IP(Netlify/GitHub Actions)から429を返しやすい。
+  // clientを変えながら少し待って再試行する。全部ダメならnull。
+  const clients = ["gtx", "dict-chrome-ex", "te_lib"];
+  for (let attempt = 0; attempt < clients.length; attempt++) {
+    if (attempt > 0) await sleep(attempt === 1 ? 500 : 1200);
+    const url =
+      "https://translate.googleapis.com/translate_a/single?" +
+      new URLSearchParams({ client: clients[attempt], sl: sourceLang, tl: "ja", dt: "t", q: protectedText });
+    let resp;
+    try {
+      resp = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
+    } catch {
+      continue;
+    }
+    if (!resp.ok) continue;
+    const data = await resp.json().catch(() => null);
+    if (!data || !Array.isArray(data[0])) continue;
+    const translated = data[0].map((seg) => (seg && seg[0]) || "").join("");
+    if (translated.trim()) return restoreText(translated, restore, sourceLang);
+  }
+  return null;
 }
 
 async function translateLong(text, sourceLang, map, pattern) {
@@ -350,16 +364,24 @@ async function fetchTweetTranslation(statusId) {
   };
 }
 
-async function fetchForumTranslation(community, threadId) {
-  const resp = await fetch(`https://forum.nexon.com/api/v1/thread/${threadId}`, {
-    headers: { "User-Agent": "Mozilla/5.0" },
-  });
-  if (!resp.ok) return null;
-  const data = await resp.json().catch(() => null);
-  if (!data) return null;
+export async function fetchForumTranslation(community, threadId) {
+  // 失敗理由を返す。リンクが見つからないのと混同すると原因が追えないため。
+  let data = null;
+  for (let attempt = 0; attempt < 2 && !data; attempt++) {
+    if (attempt > 0) await sleep(600);
+    try {
+      const resp = await fetch(`https://forum.nexon.com/api/v1/thread/${threadId}`, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+      });
+      if (resp.ok) data = await resp.json().catch(() => null);
+    } catch {
+      // 次の試行へ
+    }
+  }
+  if (!data) return { error: "forum-fetch" };
   const title = (data.title || "").trim();
   const body = htmlToText(data.content || "");
-  if (!title && !body) return null;
+  if (!title && !body) return { error: "forum-fetch" };
   const slug = community.toLowerCase();
   const [lang, map, pattern] =
     slug.endsWith("tw")
@@ -367,9 +389,10 @@ async function fetchForumTranslation(community, threadId) {
       : slug.endsWith("kr") || /[\uac00-\ud7a3]/.test(title + body)
         ? ["ko", NAMES_KR, PROTECT_KR_RE]
         : ["en", NAMES_EN, PROTECT_EN_RE];
-  const translatedTitle = await translateProtected(title, lang, map, pattern);
   const translatedBody = await translateLong(body, lang, map, pattern);
-  if (translatedTitle === null || translatedBody === null) return null;
+  if (translatedBody === null) return { error: "translate" };
+  // タイトルだけ失敗したら原文タイトルで出す。本文が訳せていれば用は足りる
+  const translatedTitle = (await translateProtected(title, lang, map, pattern)) || title;
   return {
     id: String(threadId),
     title: translatedTitle,
@@ -525,11 +548,11 @@ export async function buildTweetMessage(result) {
   return { embeds, attachment, content };
 }
 
-async function translateTextToMessage(text) {
+export async function translateTextToMessage(text) {
   const forum = [...text.matchAll(FORUM_RE)][0];
   if (forum) {
     const result = await fetchForumTranslation(forum[1], forum[2]);
-    if (result) {
+    if (result && !result.error) {
       return {
         content: "",
         attachment: null,
@@ -544,11 +567,24 @@ async function translateTextToMessage(text) {
         ],
       };
     }
+    return {
+      content:
+        result && result.error === "translate"
+          ? "フォーラム記事は見つけたけど、翻訳サービスが応答しなかったよ（429の可能性）。少し待ってからもう一度試してね"
+          : "フォーラム記事は見つけたけど、本文の取得に失敗したよ。少し待ってからもう一度試してね",
+      attachment: null,
+      embeds: [],
+    };
   }
   const tweet = [...text.matchAll(STATUS_RE)].filter((m) => !m[3])[0];
   if (tweet) {
     const result = await fetchTweetTranslation(tweet[2]);
     if (result) return buildTweetMessage(result);
+    return {
+      content: "投稿は見つけたけど翻訳できなかったよ（日本語の投稿か、取得に失敗したかも）",
+      attachment: null,
+      embeds: [],
+    };
   }
   return null;
 }
@@ -598,14 +634,27 @@ export async function handleInteraction(request, env, ctx) {
   let text = "";
   if (data.resolved && data.resolved.messages) {
     const messages = Object.values(data.resolved.messages);
-    if (messages[0]) text = messages[0].content || "";
+    if (messages[0]) {
+      // 本文が空でEmbedにだけリンクがある投稿(Webhook等)も拾う
+      const embedUrls = (messages[0].embeds || []).map((e) => e.url || "").join("\n");
+      text = `${messages[0].content || ""}\n${embedUrls}`;
+    }
   }
   if (!text && data.options) {
     const option = data.options.find((o) => o.name === "url");
     if (option) text = String(option.value || "");
   }
   const followUp = (async () => {
-    const built = text ? await translateTextToMessage(text) : null;
+    let built = null;
+    try {
+      built = text.trim() ? await translateTextToMessage(text) : null;
+    } catch {
+      built = {
+        content: "翻訳の途中でエラーが起きたよ。少し待ってからもう一度試してね",
+        attachment: null,
+        embeds: [],
+      };
+    }
     const payload = built
       ? {
           ...(built.content ? { content: built.content } : {}),
@@ -699,7 +748,7 @@ export async function runOnce(env) {
       let replied = false;
       for (const [, community, threadId] of forumLinks) {
         const result = await fetchForumTranslation(community, threadId);
-        if (!result) continue;
+        if (!result || result.error) continue;
         replied =
           (await postReply(env, channelId, message.id, {
             title: `🇯🇵 ${result.title.slice(0, 240)}`,
