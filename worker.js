@@ -100,6 +100,7 @@ const GLOSSARY = {
   "合同射撃訓練（射撃訓練）": "合同火力演習「射撃演習」",
   "合同射撃訓練": "合同火力演習",
   "射撃訓練": "射撃演習",
+  "氷の女王": "氷の魔女",
 };
 
 function escapeRe(s) {
@@ -207,6 +208,12 @@ Object.assign(NAMES_EN, {
   "Wildhunt": "ワイルドハント",
   "Odysseia": "オデュッセイア",
   "Kronos": "クロノス",
+});
+// 生徒の異名も日本語版の正式表記に固定する(アズサ: 氷の魔女)
+Object.assign(NAMES_EN, {
+  "ice queen": "氷の魔女",
+  "Ice Queen": "氷の魔女",
+  "Ice queen": "氷の魔女",
 });
 const PROTECT_EN_RE = compileProtect(NAMES_EN, true);
 const PROTECT_TW_RE = compileProtect(NAMES_TW, false);
